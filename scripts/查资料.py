@@ -28,8 +28,9 @@ GAP = float(os.environ.get("UMOOC_GAP") or 1.0)
 
 # 图标 -> 扩展名猜测(仅在没有 Content-Disposition 时兜底;实测平台几乎总会给真名)
 ICON_EXT = {"pdf": ".pdf", "word": ".docx", "excel": ".xlsx", "ppt": ".pptx",
-            "photo": ".png", "text": ".txt", "zip": ".zip", "rar": ".rar",
-            "video": ".mp4", "audio": ".mp3"}
+            "powerpoint": ".pptx", "photo": ".png", "text": ".txt", "zip": ".zip",
+            "rar": ".rar", "video": ".mp4", "audio": ".mp3", "doc": ".doc",
+            "xls": ".xls", "ppt_old": ".ppt", "unknown": ""}
 
 _last = [0.0]
 
@@ -108,15 +109,25 @@ def res_tree_of(op, query, cid):
             if sub != fid and sub not in seen:
                 queue.append((sub, nm or ("目录%s" % sub)))
         # 文件: 与该目录同形态的 download_preview 链接
+        # ⚠️ 列表页的图标有两种写法:
+        #    <span class="ico_powerpoint" style="..."></span>  <- 课程资源树(带 </span>)
+        #    <img src="icons/pdf.gif" ...>                     <- 栏目文件列表(自闭合)
+        #    旧正则只认 icons/xxx.gif,所以"课程资源"树里的文件 icon 全是 unknown,
+        #    连带 PDF 回退分支也不触发。这里把 class 名一起抓出来定扩展名。
         for m in re.finditer(
-                r'href="\s*([^"]*download_preview\.jsp[^"]*)"[^>]*>([^<]{1,80})</a>', t, re.S):
+                r'(?:class="ico_([a-z0-9_]+)"|icons/([a-z0-9_]+)\.(?:gif|png)")[^>]*>'
+                r'(?:\s*</span>)?\s*(?:&nbsp;)?\s*'
+                r'<a[^>]*href="\s*([^"]*download_preview\.jsp[^"]*)"[^>]*>([^<]*)</a>',
+                t, re.S):
+            icon = m.group(1) or m.group(2) or "unknown"
+            href, name = m.group(3), m.group(4)
             q = urllib.parse.parse_qs(
-                urllib.parse.urlparse(re.sub(r"\s+", "", m.group(1))).query)
+                urllib.parse.urlparse(re.sub(r"\s+", "", href)).query)
             rid = (q.get("resid") or [""])[0]
             if not rid:
                 continue
-            out.append({"name": re.sub(r"\s+", " ", chk.html.unescape(m.group(2))).strip(),
-                        "icon": "unknown", "fileid": (q.get("fileid") or [""])[0],
+            out.append({"name": re.sub(r"\s+", " ", chk.html.unescape(name)).strip(),
+                        "icon": icon, "fileid": (q.get("fileid") or [""])[0],
                         "resid": rid, "cid": cid, "group": label})
     return out
 
@@ -241,7 +252,7 @@ def show(cid, cols, res, tree_only=False):
                 print("   [%s]" % g)
                 last_group = g
             ext = ICON_EXT.get(f["icon"], "") if f["icon"] != "unknown" else ""
-            label = (f.get("fullname") or (f["name"] + ext))[:50]
+            label = (f.get("fullname") or with_ext(f["name"], ext))[:50]
             print("   %-52s %-6s resid=%s" % (label, f["icon"], f["resid"]))
     print("\n下载: python 查资料.py %s --download <目录> [--column <columnId>]" % cid)
     print()
@@ -250,6 +261,17 @@ def show(cid, cols, res, tree_only=False):
 # ---------------------------------------------------------------- 下载
 def safe(name):
     return re.sub(r'[\\/:*?"<>|\r\n\t]', "_", name).strip()[:120] or "未命名"
+
+
+def with_ext(name, ext):
+    """标题 + 扩展名,但不重复加。列表标题常常已经带 .pptx/.pdf 了
+    (像 "9第九章：网络地址转换技术.pptx"),再拼一次会变成 .pptx.pptx。"""
+    if not ext:
+        return name
+    n = name.lower()
+    if n.endswith(ext.lower()):
+        return name
+    return name + ext
 
 
 def download(op, res, outdir, cid, retries=3, skip_exist=True):
@@ -272,7 +294,8 @@ def download(op, res, outdir, cid, retries=3, skip_exist=True):
             os.makedirs(sub, exist_ok=True)
 
             # 目标文件名(尽量提前定好,方便跳过已存在的)
-            guess = safe(f.get("fullname") or (f["name"] + ICON_EXT.get(f["icon"], "")))
+            guess = safe(f.get("fullname")
+                         or with_ext(f["name"], ICON_EXT.get(f["icon"], "")))
             if skip_exist:
                 stem = os.path.splitext(guess)[0]
                 # 已存在判定: 同名,或"文件名(1).ext"这种撞名副本,或去掉扩展名前缀相同
@@ -292,6 +315,7 @@ def download(op, res, outdir, cid, retries=3, skip_exist=True):
 
             body = cd = None
             err = ""
+            perm_denied = False
             for attempt in range(retries):
                 pace()
                 p = ("/meol/common/script/download.jsp?fileid=%s&resid=%s&lid=%s&preview=preview"
@@ -308,9 +332,27 @@ def download(op, res, outdir, cid, retries=3, skip_exist=True):
                     # ⚠️ 错误页前面有几十个换行,必须先 strip 再判断,
                     #    否则 body[:15].lstrip() 是空串、startswith 永远 False,
                     #    777 字节的 error.css 页面就被当成"下载成功"了。
+                    # ⚠️ 还要认 <script>alert('访问过于频繁')</script> 这种限流页:
+                    #    它不以 <html/<!doctype 开头,漏判就会被当成成功落盘成坏文件。
                     head = (body or b"")[:400].lstrip().lower()
-                    if not body or head.startswith(b"<!doctype") or head.startswith(b"<html"):
-                        err = "返回空或错误页(%d 字节)" % len(body or b"")
+                    if not body or head.startswith(b"<!doctype") or head.startswith(b"<html") \
+                            or head.startswith(b"<script"):
+                        # 777 字节的错误页有三种,正文里能分辨:
+                        #   "没有权限，不允许下载" -> 老师关了下载权限(重试无用)
+                        #   "访问过于频繁"       -> 限流(退避后重试有意义)
+                        #   "资源不存在"         -> 资源被删/ resid 过期
+                        #   其他                  -> 按通用错误页处理
+                        txt = re.sub(r"<[^>]+>", " ", chk.dec(body or b""))
+                        txt = re.sub(r"\s+", "", txt)
+                        if "没有权限" in txt or "不允许下载" in txt:
+                            err = "没有权限,不允许下载(仅可预览)"
+                            perm_denied = True
+                        elif "过于频繁" in txt or "访问过于" in txt:
+                            err = "访问过于频繁(限流)"
+                        elif "不存在" in txt or "找不到" in txt:
+                            err = "资源不存在(resid 可能已失效)"
+                        else:
+                            err = "返回空或错误页(%d 字节)" % len(body or b"")
                         body = None
                     else:
                         err = ""
@@ -319,28 +361,47 @@ def download(op, res, outdir, cid, retries=3, skip_exist=True):
                     err = str(e) or repr(e)
                     body = None
                 # 重试前退避,平台掐连接后立刻再打只会继续失败
-                if attempt < retries - 1:
+                # ⚠️ 权限被拒是确定性失败,重试只是浪费配额
+                if attempt < retries - 1 and not perm_denied:
                     time.sleep(2 * (attempt + 1))
 
             if body is None:
-                # PDF 走 download.jsp 有时只回 777 字节错误页,换 resPdfShow.do 再试一次。
-                # (反过来不行: resPdfShow 对 Word 返回 0 字节,所以只给 PDF 用)
-                if f["icon"] == "pdf":
-                    try:
-                        pace()
-                        p2 = "/meol/analytics/resPdfShow.do?resId=%s&lid=%s" % (f["resid"], cid)
-                        req = urllib.request.Request(
-                            chk.SITE + p2,
-                            headers={"User-Agent": chk.UA,
-                                     "Referer": chk.SITE + "/meol/common/homework.html"})
-                        with op.open(req, timeout=180) as r:
-                            b2 = r.read()
-                        if b2[:4] == b"%PDF":
-                            body, cd = b2, ""
-                            print("  [回退] resPdfShow 取到 %d 字节" % len(b2))
-                    except Exception:
-                        pass
+                # 回退 1: resPdfShow.do —— 在线预览端点。
+                # ⚠️ 旧注释说"它对 Word 返回 0 字节,只给 PDF 用",实测**不成立**:
+                #   平台的权限限制只加在 download.jsp 上,resPdfShow.do 照样放行,
+                #   非 PDF 资源会以 PDF 预览版返回(pptx -> PDF 转换件)。
+                #   所以这里对**所有类型**都试,命中 %PDF 头才算数。
+                #   注意: 拿到的可能不是原始文件(比如 pptx 转成了 PDF),
+                #   文件名要另找 —— 见下面的 attribute_file.jsp。
+                try:
+                    pace()
+                    p2 = "/meol/analytics/resPdfShow.do?resId=%s&lid=%s" % (f["resid"], cid)
+                    req = urllib.request.Request(
+                        chk.SITE + p2,
+                        headers={"User-Agent": chk.UA,
+                                 "Referer": chk.SITE + "/meol/common/homework.html"})
+                    with op.open(req, timeout=180) as r:
+                        b2 = r.read()
+                    if b2[:4] == b"%PDF":
+                        body, cd = b2, ""
+                        f["_via_preview"] = True
+                        print("  [回退] resPdfShow 取到 %d 字节(权限受限,走预览端点)"
+                              % len(b2))
+                except Exception:
+                    pass
+
             if body is None:
+                print("  [失败] %s :: %s" % (guess[:50], err[:60]))
+                fail += 1
+                continue
+
+            # 落盘前最后一道闸: 内容里带脚本或 HTML 骨架的都不是文件本体。
+            # (限流页 <script>alert(...)</script>、777 错误页都过不了这关,
+            #  防止任何漏判的拦截页被写进磁盘冒充课件。)
+            probe = body[:400].lstrip().lower()
+            if probe.startswith(b"<script") or probe.startswith(b"<!doctype") \
+                    or probe.startswith(b"<html") or b"<script" in probe:
+                err = "下载到的是拦截/错误页,非文件本体"
                 print("  [失败] %s :: %s" % (guess[:50], err[:60]))
                 fail += 1
                 continue
@@ -351,8 +412,12 @@ def download(op, res, outdir, cid, retries=3, skip_exist=True):
                 fn = urllib.parse.unquote(m.group(1))
             elif f.get("fullname"):
                 fn = f["fullname"]
+            elif f.get("_via_preview"):
+                # 走预览端点拿到的,原始类型未知(可能是 pptx 被转成 PDF),
+                # 扩展名按 PDF 处理,避免存成 .pptx 却其实是 PDF。
+                fn = with_ext(f["name"], ".pdf")
             else:
-                fn = f["name"] + ICON_EXT.get(f["icon"], "")
+                fn = with_ext(f["name"], ICON_EXT.get(f["icon"], ""))
             fn = safe(fn)
             # 撞名加序号
             full = os.path.join(sub, fn)

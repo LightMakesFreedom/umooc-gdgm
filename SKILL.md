@@ -25,10 +25,16 @@ python scripts/查作业.py <courseId> <hwtId> # 读某次作业要求+草稿
 python scripts/查资料.py <courseId>                       # 列出全部栏目的资料
 python scripts/查资料.py <courseId> --tree                # 只看栏目结构(最快,不拉文件)
 python scripts/查资料.py <courseId> --column <columnId>   # 只看某个栏目
-python scripts/查资料.py <courseId> --download D:\课件     # 全部下载
+python scripts/查资料.py <courseId> --download D:\课件     # 全部下载(串行,慢)
 python scripts/查资料.py <courseId> --download D:\课件 --column <columnId>  # 只下一个栏目
 python scripts/查资料.py --courses                        # 看课程 ID
+
+# ⚡ 批量下载用这个 —— 并发加速(实测快 4 倍, 平台不拒绝并发下载)
+python scripts/下载加速.py <courseId> --out D:\课件               # 6 线程并发下载
+python scripts/下载加速.py <courseId> --out D:\课件 --workers 8   # 调高并发
+python scripts/下载加速.py <courseId> --out D:\课件 --tree 栏目树.txt  # 从已存栏目树逐栏目扫,避开请求数硬墙
 ```
+**下载加速要点**:串行 `查资料.py --download` 有 pace(1秒/请求)+逐文件下载,200 文件要 200 秒;`下载加速.py` 用多连接并发(默认6),实测 12 文件 4.4 秒 vs 串行 18 秒。并发只放开了**下载请求**——平台卡的是**并发登录**(约1-2会话),每线程各自 `new_opener()` 共享 cookie 即可。断点续传/权限预览回退/错误页识别都已内置。详见 `references/api.md` 的「并发下载突破」。
 
 凭据在 `config.json`(技能根目录,只存本机);会话缓存在 `scripts/session.json`,过期才自动登录。
 
@@ -118,7 +124,8 @@ git -C ~/.workbuddy/skills/umooc-gdgm pull
 
 ### scripts/
 - `查作业.py` — 作业查询主工具(零第三方依赖,标准库)
-- `查资料.py` — 课程资料查看+批量下载(复用查作业的会话层)
+- `查资料.py` — 课程资料查看+串行批量下载(复用查作业的会话层)
+- `下载加速.py` — ⚡ 并发批量下载(默认6线程,快约4倍;断点续传+预览回退+错误页识别)
 - `提交作业.py` — 图片上传+作业提交+验证(需用户明确授权后才用;`--verify` 只读验证)
 - `_offline_test.py` — 资料解析的离线单测(拿真实 HTML 片段跑,不联网)
 
